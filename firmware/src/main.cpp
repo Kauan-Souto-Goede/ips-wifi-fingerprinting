@@ -14,7 +14,8 @@
 
 #define MQTT_TOPIC_BRUTOS       TOPIC_PREFIX "/dados_brutos"
 #define MQTT_TOPIC_CALIBRACAO   TOPIC_PREFIX "/calibracao"
-#define MQTT_BUFFER_SIZE        8192   // cabe o JSON de calibração
+#define MQTT_BUFFER_SIZE        32768  // cabe o JSON de calibração (muitos pontos)
+#define SCAN_JSON_SIZE          8192   // JSON de um scan
 #define ARQUIVO_CALIBRACAO      "/calibracoes.json"
 
 #ifndef SCAN_INTERVALO_MS
@@ -71,39 +72,47 @@ void reconectarMQTT() {
 // O Python assina o tópico com retain=false, então só precisa estar online
 // quando o ESP32 boota — mas como usamos retained=true no publish, ele
 // receberá mesmo que conecte depois.
-void publicarCalibracao() {
+bool publicarCalibracao() {
   if (!LittleFS.exists(ARQUIVO_CALIBRACAO)) {
     Serial.println("[Cal] Arquivo de calibracao nao encontrado na flash. Pulando.");
-    return;
+    return true;   // nada a publicar: nao tenta de novo
   }
 
   File f = LittleFS.open(ARQUIVO_CALIBRACAO, "r");
   if (!f) {
     Serial.println("[Cal] Erro ao abrir arquivo de calibracao.");
-    return;
+    return false;
   }
 
-  size_t tamanho = f.size();
-  if (tamanho == 0 || tamanho >= MQTT_BUFFER_SIZE) {
-    Serial.printf("[Cal] Tamanho invalido: %d bytes. Pulando.\n", tamanho);
-    f.close();
-    return;
-  }
-
-  // Lê tudo em um buffer estático (evita heap)
+  // Le o arquivo tirando espacos e quebras de linha fora das aspas: o JSON da
+  // calibracao e salvo indentado e, com muitos pontos, passaria do buffer.
   static char bufCal[MQTT_BUFFER_SIZE];
-  size_t lido = f.readBytes(bufCal, tamanho);
-  bufCal[lido] = '\0';
+  size_t n = 0;
+  bool emTexto = false;
+  while (f.available()) {
+    char c = (char)f.read();
+    if (c == '"') emTexto = !emTexto;
+    if (!emTexto && (c == ' ' || c == '\n' || c == '\r' || c == '\t')) continue;
+    if (n >= MQTT_BUFFER_SIZE - 64) {   // folga para o cabecalho MQTT
+      Serial.printf("[Cal] Calibracao maior que %d bytes. Aumente MQTT_BUFFER_SIZE.\n",
+                    MQTT_BUFFER_SIZE);
+      f.close();
+      return true;   // nao adianta tentar de novo
+    }
+    bufCal[n++] = c;
+  }
+  bufCal[n] = '\0';
   f.close();
 
-  // retained = true → Python recebe mesmo se conectar depois do boot
+  // retained = true -> o Python recebe mesmo se conectar depois do boot
   if (mqttClient.publish(MQTT_TOPIC_CALIBRACAO, bufCal, /*retained=*/true)) {
-    Serial.printf("[Cal] Calibracao publicada: %d bytes → %s\n",
-                  lido, MQTT_TOPIC_CALIBRACAO);
-  } else {
-    Serial.println("[Cal] Falha ao publicar calibracao (verifique MQTT_BUFFER_SIZE).");
+    Serial.printf("[Cal] Calibracao publicada: %d bytes -> %s\n", n, MQTT_TOPIC_CALIBRACAO);
+    return true;
   }
-}
+  Serial.println("[Cal] Falha ao publicar calibracao. Nova tentativa em 10 s.");
+  return false;
+};
+
 
 // ─── Core 0: Escaneamento ──────────────────────────────────────────────────────
 void taskEscaneamento(void *pvParameters) {
@@ -142,12 +151,13 @@ void taskEscaneamento(void *pvParameters) {
 // ─── Core 1: Publicação MQTT ───────────────────────────────────────────────────
 void taskMQTT(void *pvParameters) {
   PacoteRedes pacote;
-  static char jsonBuffer[MQTT_BUFFER_SIZE];
+  static char jsonBuffer[SCAN_JSON_SIZE];
 
   // Garante conexão e publica calibração uma única vez no boot
   if (WiFi.status() != WL_CONNECTED) conectarWiFi();
   reconectarMQTT();
-  publicarCalibracao();   // ← publicação única no boot
+  bool calibracaoEnviada = publicarCalibracao();
+  unsigned long ultimaTentativaCal = millis();
 
   while (true) {
     if (WiFi.status() != WL_CONNECTED) {
@@ -156,6 +166,12 @@ void taskMQTT(void *pvParameters) {
     }
     if (!mqttClient.connected()) reconectarMQTT();
     mqttClient.loop();
+
+    // Se a calibracao nao saiu no boot, tenta de novo a cada 10 s.
+    if (!calibracaoEnviada && millis() - ultimaTentativaCal > 10000) {
+      calibracaoEnviada = publicarCalibracao();
+      ultimaTentativaCal = millis();
+    }
 
     if (xQueueReceive(filaPacotes, &pacote, pdMS_TO_TICKS(100)) != pdPASS) {
       continue;
