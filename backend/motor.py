@@ -21,6 +21,20 @@ def carregar_coordenadas(caminho):
     return {}
 
 
+def limpar_texto(texto: str) -> str:
+    """Aplica os backspaces digitados no monitor serial (o ESP32 grava o caractere
+    de apagar dentro do nome) e remove outros caracteres de controle, que deixam
+    o JSON inválido."""
+    saida = []
+    for ch in texto:
+        if ch in "\b\x7f":
+            if saida:
+                saida.pop()
+        elif ord(ch) >= 32 or ch in "\n\r\t":
+            saida.append(ch)
+    return "".join(saida)
+
+
 def scan_valido(obj) -> bool:
     return isinstance(obj, dict) and all(
         isinstance(k, str) and isinstance(v, (int, float)) for k, v in obj.items()
@@ -58,9 +72,15 @@ def main():
 
     def ao_receber(client, userdata, msg):
         try:
-            dados = json.loads(msg.payload.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            print("[ERRO] Payload inválido ignorado.")
+            texto = msg.payload.decode("utf-8", errors="replace")
+            try:
+                # strict=False aceita caracteres de controle dentro dos nomes dos pontos
+                # (ex.: Backspace digitado na calibração); engine.limpar_nome os remove.
+                dados = json.loads(texto, strict=False)
+            except json.JSONDecodeError:
+                dados = json.loads(limpar_texto(texto), strict=False)
+        except json.JSONDecodeError as e:
+            print(f"[ERRO] Payload inválido ignorado ({msg.topic}): {e}")
             return
 
         if msg.topic == cfg["topico_calibracao"]:

@@ -199,7 +199,9 @@ void loop() {
           estadoAtual = AGUARDANDO_COMANDO;
           imprimirMenu();
         }
-      } else {
+      } else if (c == '\b' || c == 127) {          // backspace: apaga o ultimo caractere
+        if (inputBuffer.length() > 0) inputBuffer.remove(inputBuffer.length() - 1);
+      } else if (c >= 32) {                          // ignora outros caracteres de controle
         inputBuffer += c;
       }
       return;

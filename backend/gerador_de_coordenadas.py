@@ -1,233 +1,178 @@
-import tkinter as tk
-from tkinter import filedialog, messagebox
+"""Marca os pontos de calibração sobre a planta da SUA casa (um ou vários andares).
+
+Uso (na pasta backend):
+    pip install Pillow
+    python gerador_de_coordenadas.py
+
+1. "+ Andar": escolha a imagem da planta (PNG/JPG) e dê um nome ao andar.
+   A imagem é copiada para docs/planta/.
+2. Digite o nome do ponto EXATAMENTE como vai digitar na calibração do ESP32
+   (minúsculas, sem acento), aperte Enter e clique no lugar dele na planta.
+3. "Salvar" grava docs/planta/pontos.json, que o motor e o dashboard leem.
+
+Clicar com o botão direito num ponto da lista remove o ponto.
+Se já existir um pontos.json, ele é carregado para você continuar.
+"""
 import json
 import os
+import shutil
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog
 
 try:
     from PIL import Image, ImageTk
 except ImportError:
-    print("Erro: A biblioteca Pillow não está instalada.")
-    print("Execute 'pip install Pillow' no terminal para resolver.")
-    exit(1)
+    raise SystemExit("Instale o Pillow antes:  pip install Pillow")
 
-class FloorPlanMapper:
+RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PASTA_PLANTA = os.path.join(RAIZ, "docs", "planta")
+ARQUIVO = os.path.join(PASTA_PLANTA, "pontos.json")
+LARGURA_MAX, ALTURA_MAX = 900, 680
+
+
+class Marcador:
     def __init__(self, root):
         self.root = root
-        self.root.title("Gerador de Coordenadas de Planta Baixa")
-        self.root.geometry("1000x700")
-        
-        self.rooms = {}
-        self.pins = {}  # Guarda as referências dos desenhos no canvas
-        self.pending_room = None
-        self.img_width = 0
-        self.img_height = 0
-        self.tk_image = None
-        
-        self._setup_ui()
-        self._init_presets()
+        root.title("Pontos de calibração na planta")
+        self.dados = {"andares": [], "pontos": {}}
+        self.andar = None          # id do andar exibido
+        self.pendente = None       # ponto esperando o clique
+        self.img_tk = None
+        self.escala = 1.0
+        self._montar_tela()
+        self._carregar()
 
-    def _setup_ui(self):
-        # --- Barra de Ferramentas (Topo) ---
-        toolbar = tk.Frame(self.root, padx=10, pady=10, bg="#f3f4f6")
-        toolbar.pack(fill=tk.X)
-        
-        tk.Button(toolbar, text="📂 Carregar Planta", command=self.load_image, bg="white").pack(side=tk.LEFT, padx=5)
-        
-        self.room_entry = tk.Entry(toolbar, width=20)
-        self.room_entry.pack(side=tk.LEFT, padx=(20, 5))
-        self.room_entry.bind('<Return>', lambda e: self.add_room())
-        
-        tk.Button(toolbar, text="+ Adicionar", command=self.add_room, bg="white").pack(side=tk.LEFT, padx=5)
-        
-        self.instruction_label = tk.Label(toolbar, text="Carregue uma imagem para começar", fg="#185fa5", bg="#e6f1fb", padx=10, pady=2)
-        self.instruction_label.pack(side=tk.LEFT, padx=20)
+    # ── Interface ────────────────────────────────────────────────────────
+    def _montar_tela(self):
+        topo = tk.Frame(self.root, padx=8, pady=8)
+        topo.pack(fill=tk.X)
+        tk.Button(topo, text="+ Andar", command=self.novo_andar).pack(side=tk.LEFT)
+        self.lista_andares = tk.Frame(topo)
+        self.lista_andares.pack(side=tk.LEFT, padx=10)
+        tk.Button(topo, text="Salvar", command=self.salvar, bg="#2ecc71").pack(side=tk.RIGHT)
 
-        # --- Área Principal ---
-        main_frame = tk.Frame(self.root, padx=10, pady=10)
-        main_frame.pack(fill=tk.BOTH, expand=True)
-        
-        # Esquerda: Canvas (Planta)
-        canvas_frame = tk.Frame(main_frame, bd=1, relief=tk.SOLID)
-        canvas_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        
-        self.canvas = tk.Canvas(canvas_frame, bg="#ffffff", cursor="crosshair")
-        self.canvas.pack(fill=tk.BOTH, expand=True)
-        self.canvas.bind("<Button-1>", self.on_canvas_click)
-        
-        # Direita: Painel Lateral
-        right_panel = tk.Frame(main_frame, width=250, padx=10)
-        right_panel.pack(side=tk.RIGHT, fill=tk.Y)
-        
-        tk.Label(right_panel, text="Cômodos:", font=("Arial", 10, "bold")).pack(anchor=tk.W)
-        
-        self.room_listbox = tk.Listbox(right_panel, height=12, selectmode=tk.SINGLE, activestyle="none")
-        self.room_listbox.pack(fill=tk.BOTH, expand=True, pady=5)
-        self.room_listbox.bind('<<ListboxSelect>>', self.on_listbox_select)
-        
-        tk.Button(right_panel, text="❌ Remover Selecionado", command=self.remove_room, bg="#fee2e2", fg="#991b1b").pack(fill=tk.X, pady=5)
-        
-        tk.Label(right_panel, text="JSON Output:", font=("Arial", 10, "bold")).pack(anchor=tk.W, pady=(15, 0))
-        
-        self.json_text = tk.Text(right_panel, height=12, width=30, font=("Courier", 9), bg="#f9fafb")
-        self.json_text.pack(fill=tk.BOTH, expand=True, pady=5)
-        
-        tk.Button(right_panel, text="📋 Copiar JSON", command=self.copy_json).pack(fill=tk.X, pady=5)
-        
-        # NOVO BOTÃO: Salvar o arquivo no disco
-        tk.Button(right_panel, text="💾 Salvar coordenadas.json", command=self.save_to_file, bg="#dcfce7", fg="#166534").pack(fill=tk.X, pady=5)
+        corpo = tk.Frame(self.root)
+        corpo.pack(fill=tk.BOTH, expand=True)
+        self.canvas = tk.Canvas(corpo, width=LARGURA_MAX, height=ALTURA_MAX, bg="#ddd", cursor="crosshair")
+        self.canvas.pack(side=tk.LEFT, padx=8, pady=8)
+        self.canvas.bind("<Button-1>", self.clique)
 
-    def _init_presets(self):
-        presets = ['Sala', 'Cozinha', 'Quarto Pais', 'Banheiro Pais', 'Quarto Visitas', 'Quarto Kauan', 'Banheiro', 'Sala de Jantar', 'Corredor']
-        for p in presets:
-            self.rooms[p] = None
-        self.update_listbox()
+        lado = tk.Frame(corpo, padx=8)
+        lado.pack(side=tk.LEFT, fill=tk.Y)
+        tk.Label(lado, text="Nome do ponto (igual à calibração):").pack(anchor="w")
+        self.entrada = tk.Entry(lado, width=28)
+        self.entrada.pack(anchor="w")
+        self.entrada.bind("<Return>", lambda e: self.preparar_ponto())
+        tk.Button(lado, text="Marcar na planta", command=self.preparar_ponto).pack(anchor="w", pady=4)
+        self.aviso = tk.Label(lado, text="Adicione um andar para começar.", fg="#c0392b", wraplength=220, justify="left")
+        self.aviso.pack(anchor="w", pady=6)
+        tk.Label(lado, text="Pontos deste andar (botão direito remove):").pack(anchor="w")
+        self.lista = tk.Listbox(lado, width=30, height=24)
+        self.lista.pack(anchor="w", fill=tk.Y, expand=True)
+        self.lista.bind("<Button-3>", self.remover)
 
-    def load_image(self):
-        filepath = filedialog.askopenfilename(
-            filetypes=[("Imagens", "*.png *.jpg *.jpeg *.webp")]
-        )
-        if not filepath:
+    def _carregar(self):
+        if os.path.exists(ARQUIVO):
+            with open(ARQUIVO, encoding="utf-8") as f:
+                d = json.load(f)
+            # Só aproveita andares com imagem própria (as plantas SVG de exemplo são ignoradas).
+            proprios = {a["id"] for a in d.get("andares", []) if a.get("imagem")}
+            self.dados["andares"] = [a for a in d.get("andares", []) if a["id"] in proprios]
+            self.dados["pontos"] = {k: v for k, v in d.get("pontos", {}).items() if v.get("andar") in proprios}
+        self._redesenhar_andares()
+        if self.dados["andares"]:
+            self.mostrar(self.dados["andares"][0]["id"])
+
+    def _redesenhar_andares(self):
+        for w in self.lista_andares.winfo_children():
+            w.destroy()
+        for a in self.dados["andares"]:
+            rel = tk.RAISED if a["id"] != self.andar else tk.SUNKEN
+            tk.Button(self.lista_andares, text=a["nome"], relief=rel,
+                      command=lambda i=a["id"]: self.mostrar(i)).pack(side=tk.LEFT, padx=2)
+
+    # ── Andares ──────────────────────────────────────────────────────────
+    def novo_andar(self):
+        caminho = filedialog.askopenfilename(title="Imagem da planta",
+                                             filetypes=[("Imagens", "*.png *.jpg *.jpeg *.gif *.bmp")])
+        if not caminho:
             return
-            
-        img = Image.open(filepath)
-        img.thumbnail((800, 600), Image.Resampling.LANCZOS)
-        
-        self.img_width, self.img_height = img.size
-        self.tk_image = ImageTk.PhotoImage(img)
-        
-        self.canvas.config(width=self.img_width, height=self.img_height)
+        proximo = max([a["id"] for a in self.dados["andares"]], default=0) + 1
+        nome = simpledialog.askstring("Nome do andar", "Nome do andar (ex.: Térreo, 2º andar):",
+                                      initialvalue="Térreo" if proximo == 1 else f"{proximo}º andar")
+        if not nome:
+            return
+        os.makedirs(PASTA_PLANTA, exist_ok=True)
+        ext = os.path.splitext(caminho)[1].lower()
+        destino = f"minha_planta_andar{proximo}{ext}"
+        shutil.copyfile(caminho, os.path.join(PASTA_PLANTA, destino))
+        self.dados["andares"].append({"id": proximo, "nome": nome, "imagem": "planta/" + destino})
+        self.mostrar(proximo)
+
+    def mostrar(self, andar_id):
+        self.andar = andar_id
+        a = next(x for x in self.dados["andares"] if x["id"] == andar_id)
+        img = Image.open(os.path.join(RAIZ, "docs", a["imagem"]))
+        self.escala = min(LARGURA_MAX / img.width, ALTURA_MAX / img.height, 1.0)
+        self.w, self.h = int(img.width * self.escala), int(img.height * self.escala)
+        self.img_tk = ImageTk.PhotoImage(img.resize((self.w, self.h)))
+        self.canvas.config(width=self.w, height=self.h)
+        self._redesenhar_andares()
+        self._redesenhar_pontos()
+        self.aviso.config(text="Digite o nome do ponto e aperte Enter.")
+
+    # ── Pontos ───────────────────────────────────────────────────────────
+    def preparar_ponto(self):
+        nome = self.entrada.get().strip().lower()
+        if not self.andar:
+            messagebox.showinfo("Planta", "Adicione um andar primeiro.")
+            return
+        if nome:
+            self.pendente = nome
+            self.aviso.config(text=f"Clique na planta onde fica '{nome}'.")
+
+    def clique(self, e):
+        if not self.pendente:
+            return
+        x, y = round(100 * e.x / self.w, 1), round(100 * e.y / self.h, 1)
+        self.dados["pontos"][self.pendente] = {"x": x, "y": y, "andar": self.andar,
+                                               "rotulo": self.pendente.capitalize(), "comodo": self.pendente}
+        self.pendente = None
+        self.entrada.delete(0, tk.END)
+        self.aviso.config(text="Ponto marcado. Digite o próximo.")
+        self._redesenhar_pontos()
+
+    def remover(self, e):
+        i = self.lista.nearest(e.y)
+        nome = self.lista.get(i) if i >= 0 else None
+        if nome and messagebox.askyesno("Remover", f"Remover '{nome}'?"):
+            self.dados["pontos"].pop(nome, None)
+            self._redesenhar_pontos()
+
+    def _redesenhar_pontos(self):
         self.canvas.delete("all")
-        self.canvas.create_image(0, 0, anchor=tk.NW, image=self.tk_image)
-        
-        for room in self.rooms:
-            self.rooms[room] = None
-        self.pins.clear()
-        
-        self.select_next_room()
-        self.update_json()
+        self.canvas.create_image(0, 0, anchor="nw", image=self.img_tk)
+        self.lista.delete(0, tk.END)
+        for nome, p in sorted(self.dados["pontos"].items()):
+            if p["andar"] != self.andar:
+                continue
+            cx, cy = p["x"] * self.w / 100, p["y"] * self.h / 100
+            self.canvas.create_oval(cx - 7, cy - 7, cx + 7, cy + 7, fill="#e74c3c", outline="white", width=2)
+            self.canvas.create_text(cx + 10, cy, text=nome, anchor="w", font=("Arial", 10, "bold"))
+            self.lista.insert(tk.END, nome)
 
-    def add_room(self):
-        room_name = self.room_entry.get().strip()
-        if room_name and room_name not in self.rooms:
-            self.rooms[room_name] = None
-            self.room_entry.delete(0, tk.END)
-            self.select_room(room_name)
-
-    def remove_room(self):
-        room_name = self.pending_room
-        if not room_name:
+    def salvar(self):
+        if not self.dados["pontos"]:
+            messagebox.showinfo("Salvar", "Nenhum ponto marcado ainda.")
             return
-            
-        if room_name in self.rooms:
-            del self.rooms[room_name]
-            self.clear_pin(room_name)
-            self.select_next_room()
-            self.update_json()
+        os.makedirs(PASTA_PLANTA, exist_ok=True)
+        with open(ARQUIVO, "w", encoding="utf-8") as f:
+            json.dump(self.dados, f, indent=2, ensure_ascii=False)
+        messagebox.showinfo("Salvo", f"{len(self.dados['pontos'])} ponto(s) em {len(self.dados['andares'])} "
+                                     f"andar(es) salvos em\n{ARQUIVO}")
 
-    def select_room(self, room_name):
-        self.pending_room = room_name
-        self.instruction_label.config(text=f"Clique na planta: '{room_name}'", fg="#185fa5", bg="#e6f1fb")
-        self.update_listbox()
-
-    def select_next_room(self):
-        for room, pos in self.rooms.items():
-            if pos is None:
-                self.select_room(room)
-                return
-        self.pending_room = None
-        self.instruction_label.config(text="Todos os cômodos mapeados!", fg="#3b6d11", bg="#eefaec")
-        self.update_listbox()
-
-    def on_listbox_select(self, event):
-        selection = self.room_listbox.curselection()
-        if not selection: 
-            return
-        raw_text = self.room_listbox.get(selection[0])
-        room_name = raw_text.split(" ", 1)[1].replace(" ⬅", "").strip()
-        self.select_room(room_name)
-
-    def on_canvas_click(self, event):
-        if not self.pending_room or not self.tk_image:
-            return
-            
-        if event.x > self.img_width or event.y > self.img_height:
-            return
-            
-        px = round((event.x / self.img_width) * 100)
-        py = round((event.y / self.img_height) * 100)
-        
-        self.rooms[self.pending_room] = {'x': px, 'y': py}
-        self.draw_pin(self.pending_room, event.x, event.y)
-        self.select_next_room()
-        self.update_json()
-
-    def draw_pin(self, room_name, x, y):
-        self.clear_pin(room_name)
-        
-        r = 5
-        dot = self.canvas.create_oval(x-r, y-r, x+r, y+r, fill="#e24b4a", outline="white", width=2)
-        
-        text_bg = self.canvas.create_rectangle(x-35, y-28, x+35, y-10, fill="#141414", outline="")
-        text = self.canvas.create_text(x, y-19, text=room_name[:12], fill="white", font=("Arial", 8, "bold"))
-        
-        self.pins[room_name] = (dot, text_bg, text)
-
-    def clear_pin(self, room_name):
-        if room_name in self.pins:
-            for item in self.pins[room_name]:
-                self.canvas.delete(item)
-            del self.pins[room_name]
-
-    def update_listbox(self):
-        self.room_listbox.delete(0, tk.END)
-        for i, (room, pos) in enumerate(self.rooms.items()):
-            prefix = "●" if pos is not None else "○"
-            marker = " ⬅" if room == self.pending_room else ""
-            
-            self.room_listbox.insert(tk.END, f"{prefix} {room}{marker}")
-            
-            if room == self.pending_room:
-                self.room_listbox.itemconfig(i, {'bg': '#e6f1fb', 'fg': '#185fa5'})
-            elif pos is not None:
-                self.room_listbox.itemconfig(i, {'fg': '#3b6d11'})
-            else:
-                self.room_listbox.itemconfig(i, {'fg': '#4b5563'})
-
-    def update_json(self):
-        placed = {k: v for k, v in self.rooms.items() if v is not None}
-        self.json_text.delete(1.0, tk.END)
-        if placed:
-            self.json_text.insert(tk.END, json.dumps(placed, indent=2, ensure_ascii=False))
-
-    def copy_json(self):
-        json_data = self.json_text.get(1.0, tk.END).strip()
-        if json_data:
-            self.root.clipboard_clear()
-            self.root.clipboard_append(json_data)
-            messagebox.showinfo("Sucesso", "JSON copiado para a área de transferência!")
-
-    # NOVA FUNÇÃO: Salvar o arquivo no disco
-    def save_to_file(self):
-        placed = {k: v for k, v in self.rooms.items() if v is not None}
-        
-        if not placed:
-            messagebox.showwarning("Aviso", "Não há nenhum cômodo mapeado para salvar.")
-            return
-            
-        # Descobre a pasta exata onde este script Python está rodando
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        filepath = os.path.join(script_dir, "coordenadas.json")
-        
-        try:
-            # Escreve o arquivo JSON (ensure_ascii=False garante que acentos fiquem corretos)
-            with open(filepath, 'w', encoding='utf-8') as f:
-                json.dump(placed, f, indent=2, ensure_ascii=False)
-                
-            messagebox.showinfo("Sucesso", f"Arquivo salvo com sucesso!\n\nLocal: {filepath}")
-        except Exception as e:
-            messagebox.showerror("Erro", f"Não foi possível salvar o arquivo:\n{e}")
 
 if __name__ == "__main__":
-    root = tk.Tk()
-    app = FloorPlanMapper(root)
-    root.mainloop()
+    raiz = tk.Tk()
+    Marcador(raiz)
+    raiz.mainloop()
